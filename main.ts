@@ -1,25 +1,16 @@
-// Nonogram solver v2 (make.fun nonogram-solver-01-run-20261202)
+// Nonogram solver v3 (make.fun nonogram-solver-01-run-20261202)
+// v3 keeps the v2 architecture (BP decimation front end + exact DFS/probing core) and
+// adds exact verification to decimation: BP only proposes clamps, each batch is applied
+// through exact line propagation, contradictions are sanitised by bisection (only the
+// parts that verify against the verified base are kept; a refuted cell is dropped, never
+// flipped), and decimation stops early — handing the verified grid to the DFS — when a
+// batch sanitises to nothing. If the seeded DFS nevertheless proves the deep clamp set
+// unsatisfiable, one retry is made from a verified snapshot captured mid-decimation at
+// 1600 free cells (same trajectory, shallower). Stop-free targets are unchanged from v2
+// (850 large / 700
+// medium, 650 on the deepen retry). Verification work is bounded by a deterministic
+// line-analysis counter. The v2 design was:
 // v2 adds a belief-propagation (BP) decimation phase for puzzles with area > 1600:
-// BP messages between row/column line factors are iterated (weighted line DP), and the
-// most confident cells are clamped in batches of 50 (8 BP iterations per round) until at
-// most 700 cells remain free. On the tested sets those clamps were error-free, and the
-// exact DFS+probing of v1 then finishes the remaining core easily. If BP contradicts
-// itself during decimation its clamps are discarded entirely and the puzzle falls back
-// to the plain v1 path; if the BP-seeded DFS exhausts (proving the clamps inconsistent)
-// it also falls back. All BP work is bounded by fixed counters, never the clock.
-// Own implementation:
-//  - Line analysis by forward/backward DP over a compact (block, run) automaton,
-//    producing per-cell support counts (waysEmpty / waysFilled, Float64 capped at 1e15).
-//  - Queue-based propagation: only lines dirtied by an assignment are re-analysed;
-//    a value with zero support is ruled out.
-//  - Complete depth-first backtracking on top of propagation. The branch cell is the
-//    unknown cell whose combined row/column support probability is most skewed;
-//    the more likely value is tried first.
-//  - Deterministic: all budgets are work counters (line analyses), never the clock.
-//    A wall-clock check exists only as a last-resort safety valve and is set so the
-//    work budgets bind first in normal operation.
-// Input/output contract follows the kit starter: MAKEFUN_INPUT_DIR/<id>/puzzle.txt,
-// MAKEFUN_OUTPUT_DIR/<id>/solution.txt with '#' and '.'.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -234,32 +225,117 @@ const BP_STOP_FREE = 700;
 const BP_MAX_ROUNDS = 110;
 const BP_MAX_WORK = 160000; // line-posterior calls
 const BP_DAMP = 0.5;
+const BP_MIN_CONF = 3; // stop clamping when even the most confident free cell is below this |mR+mC|
+const VERIFY_MAX_WORK = 400000; // line analyses allowed for verification propagations per decimation run
+const SNAPSHOT_FREE = 1600; // capture a verified snapshot at this depth for one shallower DFS retry
 
-// Run BP decimation on a puzzle. Returns { grid, free, contradicted, work } where grid
-// holds clamped cells as FILLED/EMPTY and UNKNOWN elsewhere.
+// Run BP decimation on a puzzle with *verified* clamping (v3, revised design).
+// BP only proposes candidate cells; every clamp batch is applied through exact line
+// propagation (Solver.propagate) against the verified base grid:
+//  - if the batch propagates without contradiction it is committed together with every
+//    cell the propagation forced (exact consequences of verified assignments);
+//  - if it contradicts, the batch is sanitised by bisection: only the parts that verify
+//    against the (growing) verified base are kept. A cell that contradicts on its own is
+//    dropped and excluded from further candidacy — it is NEVER clamped to the opposite
+//    value (a flip would be an unverified inference, and with several correlated errors
+//    in one batch the attribution can be wrong);
+//  - if a whole batch sanitises to nothing, decimation stops there and the verified grid
+//    is handed to the exact DFS (verification as an early-stop trigger);
+//  - if BP's own iterations contradict, decimation likewise stops and returns the
+//    verified prefix instead of discarding it.
+// Verification work is bounded by the deterministic VERIFY_MAX_WORK counter of line
+// analyses, never the clock. Returns { grid, free, contradicted, work, verifyAnalyzes,
+// kept, rejected } where grid holds the verified clamps (UNKNOWN elsewhere).
 function bpDecimate(puzzle, deadlineMs, stopFree, seedGrid) {
   const W = puzzle.w;
   const H = puzzle.h;
   const rowLines = puzzle.rows.map((c) => buildLine(c, W));
   const colLines = puzzle.cols.map((c) => buildLine(c, H));
+  const verifier = new Solver(puzzle, Number.MAX_SAFE_INTEGER);
   const mR = new Float64Array(W * H);
   const mC = new Float64Array(W * H);
   const fix = new Int8Array(W * H).fill(-1);
-  if (seedGrid) for (let i = 0; i < W * H; i++) fix[i] = seedGrid[i] === FILLED ? 1 : seedGrid[i] === EMPTY ? 0 : -1;
+  const rejected = new Uint8Array(W * H);
+  let baseGrid = new Int8Array(W * H);
+  let snapshot = null; // verified base grid captured when free first drops to SNAPSHOT_FREE
+  let snapshotFree = -1;
+  let free = W * H;
+  let work = 0;
+  let keptTotal = 0;
+  let rejectedTotal = 0;
   const sig = (z) => 1 / (1 + Math.exp(-z));
   const clampN = (v, a, b) => (v < a ? a : v > b ? b : v);
   const bufR = new Float64Array(W);
   const postR = new Float64Array(W);
   const bufC = new Float64Array(H);
   const postC = new Float64Array(H);
-  let work = 0;
-  let free = 0;
-  for (let i = 0; i < W * H; i++) if (fix[i] < 0) free++;
+
+  // Sync fix[]/free with a propagated grid and adopt it as the new verified base.
+  function commitGrid(g) {
+    baseGrid = g;
+    free = 0;
+    for (let i = 0; i < W * H; i++) {
+      if (g[i] === UNKNOWN) { fix[i] = -1; free++; }
+      else fix[i] = g[i] === FILLED ? 1 : 0;
+    }
+    if (snapshot === null && free <= SNAPSHOT_FREE) {
+      snapshot = g.slice();
+      snapshotFree = free;
+    }
+  }
+  // Propagate baseGrid + cells ([idx, val01] pairs) on a copy; returns { grid, status }.
+  function propagateFrom(cells) {
+    const g = baseGrid.slice();
+    const dR = new Uint8Array(H);
+    const dC = new Uint8Array(W);
+    for (const [idx, v] of cells) {
+      g[idx] = v ? FILLED : EMPTY;
+      dR[(idx / W) | 0] = 1;
+      dC[idx % W] = 1;
+    }
+    const st = verifier.propagate(g, dR, dC);
+    return { g, st };
+  }
+  // Apply candidate clamps with exact verification, sanitising by bisection on
+  // contradiction. Returns 'ok' (at least one cell kept) | 'stop' (nothing kept, or the
+  // grid was solved by propagation) | 'budget' (verification work cap reached).
+  function tryApply(cells) {
+    const pending = cells.filter(([idx]) => baseGrid[idx] === UNKNOWN && !rejected[idx]);
+    if (pending.length === 0) return 'stop';
+    if (verifier.analyzes > VERIFY_MAX_WORK) return 'budget';
+    const { g, st } = propagateFrom(pending);
+    if (st !== 'contradiction') {
+      commitGrid(g);
+      keptTotal += pending.length;
+      return st === 'solved' ? 'stop' : 'ok';
+    }
+    if (pending.length === 1) {
+      // Single cell refuted against the verified base: drop it. No flip — the opposite
+      // value is not asserted anywhere; the cell simply stays free and unproposed.
+      rejected[pending[0][0]] = 1;
+      rejectedTotal++;
+      return 'stop';
+    }
+    const mid = pending.length >> 1;
+    const a = tryApply(pending.slice(0, mid));
+    if (a === 'budget') return 'budget';
+    const b = tryApply(pending.slice(mid));
+    if (b === 'budget') return 'budget';
+    return a === 'ok' || b === 'ok' ? 'ok' : 'stop';
+  }
   const result = (contradicted) => {
     const grid = new Int8Array(W * H);
     for (let i = 0; i < W * H; i++) grid[i] = fix[i] === 1 ? FILLED : fix[i] === 0 ? EMPTY : UNKNOWN;
-    return { grid, free, contradicted, work };
+    return { grid, free, contradicted, work, verifyAnalyzes: verifier.analyzes, kept: keptTotal, rejected: rejectedTotal, snapshot, snapshotFree };
   };
+  // Seed: propagate the seed grid (or the empty grid) to the initial verified fixpoint.
+  {
+    const g0 = new Int8Array(W * H);
+    if (seedGrid) g0.set(seedGrid);
+    const st0 = verifier.propagate(g0, new Uint8Array(H).fill(1), new Uint8Array(W).fill(1));
+    if (st0 === 'contradiction') return result(true);
+    commitGrid(g0);
+  }
   for (let round = 0; round < BP_MAX_ROUNDS; round++) {
     if (free <= stopFree) break;
     if (work >= BP_MAX_WORK) break;
@@ -295,16 +371,16 @@ function bpDecimate(puzzle, deadlineMs, stopFree, seedGrid) {
         }
       }
     }
-    if (!ok) return result(true);
-    // clamp the BATCH most confident free cells
+    if (!ok) break; // BP lost consistency: stop decimating, keep the verified prefix
+    // propose the BATCH most confident free cells; verification decides what is committed
     const scored = [];
-    for (let i = 0; i < W * H; i++) if (fix[i] < 0) scored.push(i);
+    for (let i = 0; i < W * H; i++) if (fix[i] < 0 && !rejected[i]) scored.push(i);
     scored.sort((a, b) => Math.abs(mR[b] + mC[b]) - Math.abs(mR[a] + mC[a]));
     const take = scored.slice(0, Math.min(BP_BATCH, scored.length));
     if (take.length === 0) break;
-    if (Math.abs(mR[take[0]] + mC[take[0]]) < 3) break; // nothing confident left
-    for (const i of take) fix[i] = mR[i] + mC[i] > 0 ? 1 : 0;
-    free -= take.length;
+    if (Math.abs(mR[take[0]] + mC[take[0]]) < BP_MIN_CONF) break; // nothing confident left
+    const cells = take.map((i) => [i, mR[i] + mC[i] > 0 ? 1 : 0]);
+    if (tryApply(cells) !== 'ok') break; // sanitised to nothing / solved / verify budget spent
   }
   return result(false);
 }
@@ -627,25 +703,33 @@ for (const job of order) {
   if (job.area > 1600) {
     const large = job.area > 2500;
     const bpDl = START + WALL_SAFETY_MS - 5000;
-    const trySeeded = (grid, free, budget) => {
+    const trySeeded = (grid, free, budget, probe) => {
       const s2 = new Solver(job.puzzle, budget);
       s2.deadline = START + WALL_SAFETY_MS;
-      const r2 = s2.solve(grid, free <= 900);
+      const r2 = s2.solve(grid, probe !== undefined ? probe : free <= 900);
       if (DEBUG) console.error(`${job.id} BP-DFS: ${r2.status} nodes=${s2.nodes} analyzes=${s2.analyzes} free=${free}`);
       return r2;
     };
     const bp = bpDecimate(job.puzzle, bpDl, large ? 850 : BP_STOP_FREE, null);
-    if (DEBUG) console.error(`${job.id} BP: free=${bp.free} contradicted=${bp.contradicted} work=${bp.work}`);
+    if (DEBUG) console.error(`${job.id} BP: free=${bp.free} contradicted=${bp.contradicted} work=${bp.work} verifyAnalyzes=${bp.verifyAnalyzes} kept=${bp.kept} rejected=${bp.rejected}`);
     if (!bp.contradicted && bp.free <= 1400) {
       const r2 = trySeeded(bp.grid, bp.free, large ? 150000 : 300000);
       if (r2.status === 'solved') outcome = r2;
       else if (r2.status === 'contradiction' || r2.status === 'exhausted') {
-        // Clamps were inconsistent: fall through to the plain v1 path below.
-        if (DEBUG) console.error(`${job.id} BP clamps refuted, falling back to v1`);
+        // The deep clamp set is proven unsatisfiable. One retry from the verified
+        // snapshot taken at SNAPSHOT_FREE (same decimation trajectory, shallower):
+        // poison that entered below that depth is absent there.
+        if (bp.snapshot && bp.snapshotFree > bp.free) {
+          const rS = trySeeded(bp.snapshot, bp.snapshotFree, 200000, true);
+          if (DEBUG) console.error(`${job.id} BP-snapshot-DFS: ${rS.status} free=${bp.snapshotFree}`);
+          if (rS.status === 'solved') outcome = rS;
+        }
+        // Still unsolved: fall through to the plain v1 path below.
+        if (!outcome && DEBUG) console.error(`${job.id} BP clamps refuted, falling back to v1`);
       } else if (large) {
         // Budget-aborted: deepen decimation (same trajectory, more clamps) and retry once.
         const bp2 = bpDecimate(job.puzzle, bpDl, 650, bp.grid);
-        if (DEBUG) console.error(`${job.id} BP2: free=${bp2.free} contradicted=${bp2.contradicted} work=${bp2.work}`);
+        if (DEBUG) console.error(`${job.id} BP2: free=${bp2.free} contradicted=${bp2.contradicted} work=${bp2.work} verifyAnalyzes=${bp2.verifyAnalyzes} kept=${bp2.kept} rejected=${bp2.rejected}`);
         if (!bp2.contradicted && bp2.free < bp.free) {
           const r3 = trySeeded(bp2.grid, bp2.free, 150000);
           if (r3.status === 'solved') outcome = r3;
